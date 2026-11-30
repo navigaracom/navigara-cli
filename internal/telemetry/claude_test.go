@@ -70,6 +70,19 @@ func TestBuildClaudeSkipsLinesOfAnotherSession(t *testing.T) {
 	}
 }
 
+func TestBuildClaudeSendsDesktopSessionsAsTheDesktopService(t *testing.T) {
+	for entrypoint, service := range map[string]string{"claude-desktop": "claude-code-desktop", "cli": "claude-code"} {
+		path := filepath.Join(t.TempDir(), sid+".jsonl")
+		line := user("2026-10-03T10:00:00Z", "p", "hi")
+		line["entrypoint"] = entrypoint
+		writeLines(t, path, line)
+		s, err := BuildClaude(ClaudeInput{Path: path}, Identity{}, func(string) string { return "" })
+		if err != nil || s.Service != service || s.Source != "claude_code" {
+			t.Fatalf("entrypoint %s: service=%q source=%q err=%v", entrypoint, s.Service, s.Source, err)
+		}
+	}
+}
+
 func user(at, promptID string, content any) map[string]any {
 	return map[string]any{"type": "user", "sessionId": sid, "promptId": promptID, "uuid": "u-" + at, "timestamp": at,
 		"entrypoint": "cli", "cwd": "/repo", "message": map[string]any{"role": "user", "content": content}}

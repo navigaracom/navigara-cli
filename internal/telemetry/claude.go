@@ -234,6 +234,10 @@ func BuildClaude(in ClaudeInput, ident Identity, repository func(cwd string) str
 			entrypoint = r.Entrypoint
 		}
 	}
+	// The server keeps the desktop app under its own Tool; a live session then replaces its backfill.
+	if entrypoint == claudeDesktopEntrypoint {
+		s.Service = "claude-code-desktop"
+	}
 	s.Common = ident.claudeAttributes()
 	s.Common["session.id"] = s.SessionID
 	s.Common["terminal.type"] = terminalType(entrypoint)
@@ -286,6 +290,9 @@ func BuildClaude(in ClaudeInput, ident Identity, repository func(cwd string) str
 	s.sortRecords()
 	return s, nil
 }
+
+// claudeDesktopEntrypoint is assumed from Claude Code's CLAUDE_CODE_ENTRYPOINT; no desktop transcript has confirmed it yet.
+const claudeDesktopEntrypoint = "claude-desktop"
 
 func terminalType(entrypoint string) string {
 	switch entrypoint {
