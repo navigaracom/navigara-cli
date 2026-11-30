@@ -31,6 +31,8 @@ type Span struct {
 	Start, End      time.Time
 	TraceID, SpanID string
 	Attrs           map[string]any
+	// Failed sets the OTLP error status, which the server reads as a failed call.
+	Failed bool
 }
 
 // Session is everything one native session reports.

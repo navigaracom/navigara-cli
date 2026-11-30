@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -30,29 +31,46 @@ func CopilotSessions(home string) ([]string, error) {
 // CopilotSessionID is the session folder name, which Copilot sends live as gen_ai.conversation.id.
 func CopilotSessionID(path string) string { return filepath.Base(filepath.Dir(path)) }
 
-// BuildCopilot rebuilds the chat spans and prompt events Copilot CLI sends live: one span per
-// usage record, keyed by its apiCallId, and one prompt event per user message, keyed by its
-// interactionId. Prompt text is never read.
-func BuildCopilot(path string, ident Identity) (*Session, error) {
-	f, err := os.Open(path)
+// CopilotInput is one Copilot CLI session on disk.
+type CopilotInput struct {
+	Path string
+	// Commits lists the commits made in a working directory's repository in [from, to].
+	Commits func(cwd string, from, to time.Time) []Commit
+}
+
+// copilotTypes are the record types BuildCopilot reads; other lines are skipped before decoding.
+var copilotTypes = [][]byte{
+	[]byte(`"session.usage_record"`), []byte(`"user.message"`), []byte(`"session.shutdown"`),
+	[]byte(`"session.start"`), []byte(`"session.context_changed"`), []byte(`"session.usage_checkpoint"`),
+	[]byte(`"tool.execution_start"`), []byte(`"tool.execution_complete"`), []byte(`"permission.completed"`),
+	[]byte(`"skill.invoked"`), []byte(`"abort"`),
+}
+
+// BuildCopilot rebuilds what Copilot CLI sends live: one chat span per usage record, keyed by its call
+// id, one prompt event per user message, keyed by its interactionId, and one execute_tool span per tool
+// call, keyed by its toolCallId. Live, the permission answer and the skill arrive on records with no
+// stable id; here they ride on the tool call, which a live copy replaces. Prompt text and tool
+// arguments are never sent.
+func BuildCopilot(in CopilotInput, ident Identity, repository func(cwd string) string) (*Session, error) {
+	f, err := os.Open(in.Path)
 	if err != nil {
-		return nil, fmt.Errorf("open Copilot session %q: %w", path, err)
+		return nil, fmt.Errorf("open Copilot session %q: %w", in.Path, err)
 	}
 	defer f.Close()
-	id := CopilotSessionID(path)
-	s := &Session{Source: "copilot", SessionID: id, Service: CopilotService,
+	id := CopilotSessionID(in.Path)
+	s := &Session{Source: "copilot", SessionID: id, Service: CopilotService, seen: newSeen(), commits: in.Commits,
 		Common: map[string]any{"gen_ai.conversation.id": id}}
 	for k, v := range ident.copilotAttributes() {
 		s.Common[k] = v
 	}
 	sum := sha256.Sum256([]byte(id))
-	traceID := hex.EncodeToString(sum[:16])
+	b := &copilotBuild{s: s, traceID: hex.EncodeToString(sum[:16]), repository: repository,
+		tools: map[string]*copilotTool{}, skillSources: map[string]string{}, lastCall: -1}
 	records, totals := 0, 0
 	r := bufio.NewReaderSize(f, 1<<20)
 	for {
 		line, err := r.ReadBytes('\n')
-		if len(line) > 0 && (bytes.Contains(line, []byte(`"session.usage_record"`)) ||
-			bytes.Contains(line, []byte(`"user.message"`)) || bytes.Contains(line, []byte(`"session.shutdown"`))) {
+		if len(line) > 0 && copilotRecord(line) {
 			var row copilotRow
 			if json.Unmarshal(line, &row) != nil {
 				s.miss("unreadable records")
@@ -60,22 +78,20 @@ func BuildCopilot(path string, ident Identity) (*Session, error) {
 				switch row.Type {
 				case "session.usage_record":
 					records++
-					s.copilotCall(traceID, row)
-				case "user.message":
-					s.copilotPrompt(row)
 				case "session.shutdown":
 					for _, m := range row.Data.ModelMetrics {
 						// The count comes from the file: bound it so a corrupt value cannot overflow.
 						totals += int(min(max(m.Requests.Count, 0), 1e6))
 					}
 				}
+				b.read(row)
 			}
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read Copilot session %q: %w", path, err)
+			return nil, fmt.Errorf("read Copilot session %q: %w", in.Path, err)
 		}
 	}
 	if records == 0 && totals > 0 {
@@ -84,8 +100,18 @@ func BuildCopilot(path string, ident Identity) (*Session, error) {
 		}
 		s.Missing[MissingCopilotTotals] = totals
 	}
+	b.toolSpans()
 	s.sortRecords()
 	return s, nil
+}
+
+func copilotRecord(line []byte) bool {
+	for _, t := range copilotTypes {
+		if bytes.Contains(line, t) {
+			return true
+		}
+	}
+	return false
 }
 
 type copilotRow struct {
@@ -113,16 +139,241 @@ type copilotRow struct {
 				Count float64 `json:"count"`
 			} `json:"requests"`
 		} `json:"modelMetrics"`
+		// session.start nests the context; session.context_changed is the context.
+		Context *copilotContext `json:"context"`
+		copilotContext
+		TotalNanoAiu  float64         `json:"totalNanoAiu"`
+		ToolCallID    string          `json:"toolCallId"`
+		ToolName      string          `json:"toolName"`
+		Arguments     json.RawMessage `json:"arguments"`
+		MCPServerName string          `json:"mcpServerName"`
+		MCPToolName   string          `json:"mcpToolName"`
+		Success       *bool           `json:"success"`
+		Shell         *struct {
+			ExitCode *int `json:"exitCode"`
+		} `json:"shellExecution"`
+		Error *struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		// Result is the permission answer of permission.completed; tool.execution_complete has another shape.
+		Result json.RawMessage `json:"result"`
+		Name   string          `json:"name"`
+		Source string          `json:"source"`
 	} `json:"data"`
 }
 
-func (s *Session) copilotCall(traceID string, row copilotRow) {
+type copilotContext struct {
+	Cwd    string `json:"cwd"`
+	Branch string `json:"branch"`
+}
+
+// copilotTool is one tool call, from its start to its result.
+type copilotTool struct {
+	id, name, cwd, command, mcpServer, mcpTool, skill, permission string
+	start, end                                                    time.Time
+	done, success                                                 bool
+	exitCode                                                      *int
+	errorCode                                                     string
+}
+
+type copilotBuild struct {
+	s          *Session
+	traceID    string
+	repository func(cwd string) string
+	cwd        string
+	branch     string
+	tools      map[string]*copilotTool
+	order      []string
+	// skillSources is each skill's source tier, from skill.invoked.
+	skillSources map[string]string
+	aborts       []time.Time
+	// lastCall is the span index of the latest model call; credits go on the last call of a prompt.
+	lastCall      int
+	nanoAiu       float64
+	pendingNano   float64
+	repositorySet bool
+}
+
+func (b *copilotBuild) read(row copilotRow) {
+	d := row.Data
+	switch row.Type {
+	case "session.start":
+		if d.Context != nil {
+			b.context(*d.Context)
+		}
+	case "session.context_changed":
+		b.context(d.copilotContext)
+	case "user.message":
+		b.s.copilotPrompt(row, b.branch)
+	case "session.usage_record":
+		if b.s.copilotCall(b.traceID, row) {
+			b.lastCall = len(b.s.Spans) - 1
+		}
+	case "session.usage_checkpoint":
+		b.checkpoint(d.TotalNanoAiu)
+	case "tool.execution_start":
+		if d.ToolCallID == "" {
+			return
+		}
+		tool := b.tool(d.ToolCallID)
+		tool.name, tool.start, tool.cwd = d.ToolName, row.Timestamp, b.cwd
+		tool.mcpServer, tool.mcpTool = d.MCPServerName, d.MCPToolName
+		var args struct {
+			Command any `json:"command"`
+			Skill   any `json:"skill"`
+		}
+		_ = json.Unmarshal(d.Arguments, &args)
+		tool.command, _ = args.Command.(string)
+		tool.skill, _ = args.Skill.(string)
+	case "tool.execution_complete":
+		if d.ToolCallID == "" {
+			return
+		}
+		tool := b.tool(d.ToolCallID)
+		tool.done, tool.end = true, row.Timestamp
+		tool.success = d.Success != nil && *d.Success
+		if d.Shell != nil {
+			tool.exitCode = d.Shell.ExitCode
+		}
+		if d.Error != nil {
+			tool.errorCode = d.Error.Code
+		}
+	case "permission.completed":
+		var result struct {
+			Kind string `json:"kind"`
+		}
+		if d.ToolCallID != "" && json.Unmarshal(d.Result, &result) == nil {
+			b.tool(d.ToolCallID).permission = result.Kind
+		}
+	case "skill.invoked":
+		if d.Name != "" {
+			b.skillSources[d.Name] = d.Source
+		}
+	case "abort":
+		b.aborts = append(b.aborts, row.Timestamp)
+	}
+}
+
+func (b *copilotBuild) context(c copilotContext) {
+	b.cwd, b.branch = cmp.Or(c.Cwd, b.cwd), cmp.Or(c.Branch, b.branch)
+	// shortcut: one repository per session, from its first working directory, as for Claude Code.
+	if !b.repositorySet && b.cwd != "" && b.repository != nil {
+		b.repositorySet = true
+		if url := b.repository(b.cwd); url != "" {
+			b.s.Common["vcs.repository.url.full"] = url
+		}
+	}
+}
+
+func (b *copilotBuild) tool(id string) *copilotTool {
+	tool, ok := b.tools[id]
+	if !ok {
+		tool = &copilotTool{id: id}
+		b.tools[id] = tool
+		b.order = append(b.order, id)
+	}
+	return tool
+}
+
+// checkpoint puts the AI credits since the last checkpoint on the latest model call. Copilot keeps
+// a running total per session, also across a resume, and writes it after each prompt.
+func (b *copilotBuild) checkpoint(total float64) {
+	if total < b.nanoAiu {
+		b.nanoAiu = 0
+	}
+	b.pendingNano += total - b.nanoAiu
+	b.nanoAiu = total
+	if b.lastCall < 0 || b.pendingNano <= 0 {
+		return
+	}
+	b.s.Spans[b.lastCall].Attrs["github.copilot.nano_aiu"] = b.pendingNano
+	b.pendingNano, b.lastCall = 0, -1
+}
+
+// copilotErrorTypes are the error.type values live Copilot sends for a local error code.
+var copilotErrorTypes = map[string]string{"failure": "ToolError"}
+
+func (b *copilotBuild) toolSpans() {
+	for _, id := range b.order {
+		tool := b.tools[id]
+		if tool.name == "" || tool.start.IsZero() {
+			b.s.miss("tool results without a start")
+			continue
+		}
+		cancelled := !tool.done && (tool.permission == "cancelled" || b.abortedAfter(tool.start))
+		if !tool.done && !cancelled {
+			b.s.miss("tool calls without a result")
+			continue
+		}
+		attrs := map[string]any{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": tool.name, "gen_ai.tool.call.id": id}
+		end := tool.end
+		switch {
+		case cancelled:
+			attrs["error.type"], end = "cancelled", tool.start
+		case tool.errorCode != "":
+			attrs["error.type"] = cmp.Or(copilotErrorTypes[tool.errorCode], tool.errorCode)
+		}
+		if tool.exitCode != nil {
+			attrs["process.exit.code"] = *tool.exitCode
+		}
+		if tool.mcpServer != "" {
+			attrs["github.copilot.tool.parameters.mcp_server_name"] = tool.mcpServer
+			attrs["github.copilot.tool.parameters.mcp_tool_name"] = tool.mcpTool
+		}
+		if strings.HasPrefix(tool.permission, "approved") || strings.HasPrefix(tool.permission, "denied") {
+			attrs["github.copilot.permission.result"] = tool.permission
+		}
+		if tool.name == "skill" && tool.skill != "" {
+			attrs["gen_ai.skill.name"] = tool.skill
+			if source := b.skillSources[tool.skill]; source != "" {
+				attrs["github.copilot.skill.source"] = source
+			}
+		}
+		if sha := b.commit(tool); sha != "" {
+			attrs["vcs.ref.head.revision"] = sha
+		}
+		sum := sha256.Sum256([]byte(id))
+		b.s.Spans = append(b.s.Spans, Span{Name: "execute_tool " + tool.name, Start: tool.start, End: end,
+			TraceID: b.traceID, SpanID: hex.EncodeToString(sum[:8]), Attrs: attrs, Failed: cancelled || !tool.success})
+		if end.After(b.s.End) {
+			b.s.End = end
+		}
+	}
+}
+
+func (b *copilotBuild) abortedAfter(start time.Time) bool {
+	for _, at := range b.aborts {
+		if !at.Before(start) {
+			return true
+		}
+	}
+	return false
+}
+
+// commit is the commit a successful shell call made, matched as Claude Code's backfill matches it.
+func (b *copilotBuild) commit(tool *copilotTool) string {
+	if b.s.commits == nil || tool.name != "bash" || !tool.success || tool.command == "" {
+		return ""
+	}
+	revision := ""
+	calls := commitCalls(tool.cwd, tool.command)
+	for i, call := range calls {
+		sha := b.s.claimCommit(b.s.commits(call.dir, tool.start.Add(-time.Second), tool.end.Add(time.Second)), call)
+		if i == len(calls)-1 {
+			revision = sha
+		}
+	}
+	return revision
+}
+
+// copilotCall adds the chat span of a usage record; false when the record has no call id.
+func (s *Session) copilotCall(traceID string, row copilotRow) bool {
 	u := row.Data.Usage
 	callID := cmp.Or(u.APICallID, u.Accounting.UsageID)
 	// Without the call id the span cannot meet its live copy, so it would count twice.
 	if callID == "" || row.Timestamp.IsZero() {
 		s.miss("usage records without a call id")
-		return
+		return false
 	}
 	attrs := map[string]any{
 		"gen_ai.operation.name": "chat", "gen_ai.response.id": callID,
@@ -146,9 +397,10 @@ func (s *Session) copilotCall(traceID string, row copilotRow) {
 	if row.Timestamp.After(s.End) {
 		s.End = row.Timestamp
 	}
+	return true
 }
 
-func (s *Session) copilotPrompt(row copilotRow) {
+func (s *Session) copilotPrompt(row copilotRow, branch string) {
 	if row.Data.InteractionID == "" || row.Timestamp.IsZero() {
 		s.miss("user messages without an interaction id")
 		return
@@ -159,6 +411,9 @@ func (s *Session) copilotPrompt(row copilotRow) {
 	}
 	if row.Data.TurnID != "" {
 		attrs["github.copilot.user.message.turn_id"] = row.Data.TurnID
+	}
+	if branch != "" {
+		attrs["github.copilot.git.branch"] = branch
 	}
 	s.event("github.copilot.user.message", row.Timestamp, attrs)
 }

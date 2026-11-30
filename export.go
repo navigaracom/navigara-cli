@@ -277,7 +277,7 @@ func uploadSessions(ctx context.Context, opts options, stdout, stderr io.Writer,
 				continue
 			}
 			jobs = append(jobs, job{"copilot", id, path, func() (*telemetry.Session, error) {
-				return telemetry.BuildCopilot(path, ident)
+				return telemetry.BuildCopilot(telemetry.CopilotInput{Path: path, Commits: lookupCommits}, ident, lookupRepo)
 			}})
 		}
 	}
