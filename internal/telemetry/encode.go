@@ -157,15 +157,22 @@ func eventPrefix(source string) string {
 // spanKindClient is the kind of a call to a model, as Copilot sends it.
 const spanKindClient = 3
 
+// spanStatusError is the OTLP STATUS_CODE_ERROR.
+const spanStatusError = 2
+
 func encodeTraces(s *Session, emit func(Body) error) error {
 	res := resource(s)
 	return chunk("/v1/traces", len(s.Spans), func(i int) ([]byte, error) {
 		sp := s.Spans[i]
-		return json.Marshal(map[string]any{
+		span := map[string]any{
 			"traceId": sp.TraceID, "spanId": sp.SpanID, "name": sp.Name, "kind": spanKindClient,
 			"startTimeUnixNano": nanos(sp.Start), "endTimeUnixNano": nanos(sp.End),
 			"attributes": attributes(s.Common, sp.Attrs),
-		})
+		}
+		if sp.Failed {
+			span["status"] = map[string]any{"code": spanStatusError}
+		}
+		return json.Marshal(span)
 	}, func(_ int, batch []json.RawMessage) ([]byte, error) {
 		return json.Marshal(map[string]any{"resourceSpans": []any{map[string]any{
 			"resource":   res,

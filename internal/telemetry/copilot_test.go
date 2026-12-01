@@ -1,8 +1,10 @@
 package telemetry
 
 import (
+	"cmp"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,7 +46,7 @@ func TestBuildCopilot(t *testing.T) {
 	if err != nil || len(paths) != 2 || CopilotSessionID(paths[1]) != "s-1" {
 		t.Fatalf("sessions = %v, %v; want old and s-1", paths, err)
 	}
-	s, err := BuildCopilot(path, Identity{CopilotEmail: "dev@example.com"})
+	s, err := BuildCopilot(CopilotInput{Path: path}, Identity{CopilotEmail: "dev@example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +69,7 @@ func TestBuildCopilot(t *testing.T) {
 		t.Fatalf("prompt = %+v; want its interaction id and no text", prompt)
 	}
 
-	old, err := BuildCopilot(paths[0], Identity{})
+	old, err := BuildCopilot(CopilotInput{Path: paths[0]}, Identity{}, nil)
 	if err != nil || len(old.Spans) != 0 || len(old.Events) != 1 || old.Missing[MissingCopilotTotals] != 2 {
 		t.Fatalf("old session = %+v, %v; totals are missing, the prompt is kept", old, err)
 	}
@@ -120,5 +122,116 @@ func TestBuildCopilot(t *testing.T) {
 	b := NewBatcher(func(Body) error { return nil })
 	if err := b.Add(bodies[1]); err != nil {
 		t.Fatalf("batcher rejects traces: %v", err)
+	}
+}
+
+func TestBuildCopilotToolCallsCostAndRepository(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state", "s-2", "events.jsonl")
+	start := func(at, id, name string, args map[string]any, extra map[string]any) map[string]any {
+		data := map[string]any{"toolCallId": id, "toolName": name, "arguments": args}
+		for k, v := range extra {
+			data[k] = v
+		}
+		return map[string]any{"type": "tool.execution_start", "timestamp": at, "data": data}
+	}
+	complete := func(at, id string, data map[string]any) map[string]any {
+		data["toolCallId"] = id
+		return map[string]any{"type": "tool.execution_complete", "timestamp": at, "data": data}
+	}
+	writeLines(t, path,
+		map[string]any{"type": "session.start", "timestamp": "2026-11-30T10:00:00Z", "data": map[string]any{
+			"context": map[string]any{"cwd": "/work/app", "branch": "feat/x"}}},
+		map[string]any{"type": "user.message", "timestamp": "2026-11-30T10:00:01Z", "data": map[string]any{"interactionId": "i-1"}},
+		copilotUsage("2026-11-30T10:00:02Z", "c-1", "gpt-6", 10, 1, 0, 0, 100),
+		start("2026-11-30T10:00:03Z", "t-commit", "bash", map[string]any{"command": `git commit -m "fix login"`}, nil),
+		map[string]any{"type": "permission.completed", "timestamp": "2026-11-30T10:00:04Z", "data": map[string]any{
+			"toolCallId": "t-commit", "result": map[string]any{"kind": "approved"}}},
+		complete("2026-11-30T10:00:05Z", "t-commit", map[string]any{"success": true, "shellExecution": map[string]any{"exitCode": 0}}),
+		start("2026-11-30T10:00:06Z", "t-fail", "view", map[string]any{"path": "/nope"}, nil),
+		complete("2026-11-30T10:00:07Z", "t-fail", map[string]any{"success": false, "error": map[string]any{"code": "failure"}}),
+		start("2026-11-30T10:00:08Z", "t-mcp", "github-mcp-server-get_file_contents", map[string]any{},
+			map[string]any{"mcpServerName": "github-mcp-server", "mcpToolName": "get_file_contents"}),
+		complete("2026-11-30T10:00:09Z", "t-mcp", map[string]any{"success": true}),
+		start("2026-11-30T10:00:10Z", "t-skill", "skill", map[string]any{"skill": "release"}, nil),
+		map[string]any{"type": "skill.invoked", "timestamp": "2026-11-30T10:00:10Z", "data": map[string]any{
+			"name": "release", "source": "project", "content": "secret skill text"}},
+		complete("2026-11-30T10:00:11Z", "t-skill", map[string]any{"success": true}),
+		copilotUsage("2026-11-30T10:00:12Z", "c-2", "gpt-6", 10, 1, 0, 0, 100),
+		map[string]any{"type": "session.usage_checkpoint", "timestamp": "2026-11-30T10:00:13Z", "data": map[string]any{"totalNanoAiu": 300}},
+		map[string]any{"type": "user.message", "timestamp": "2026-11-30T10:01:00Z", "data": map[string]any{"interactionId": "i-2"}},
+		start("2026-11-30T10:01:01Z", "t-cancel", "bash", map[string]any{"command": "touch x"}, nil),
+		map[string]any{"type": "abort", "timestamp": "2026-11-30T10:01:02Z", "data": map[string]any{"reason": "user_initiated"}},
+		map[string]any{"type": "permission.completed", "timestamp": "2026-11-30T10:01:02Z", "data": map[string]any{
+			"toolCallId": "t-cancel", "result": map[string]any{"kind": "cancelled"}}},
+		start("2026-11-30T10:01:03Z", "t-denied", "bash", map[string]any{"command": "rm -rf x"}, nil),
+		map[string]any{"type": "permission.completed", "timestamp": "2026-11-30T10:01:04Z", "data": map[string]any{
+			"toolCallId": "t-denied", "result": map[string]any{"kind": "denied-interactively-by-user"}}},
+		complete("2026-11-30T10:01:05Z", "t-denied", map[string]any{"success": false, "error": map[string]any{"code": "denied"}}),
+		copilotUsage("2026-11-30T10:01:06Z", "c-3", "gpt-6", 10, 1, 0, 0, 100),
+		map[string]any{"type": "session.usage_checkpoint", "timestamp": "2026-11-30T10:01:07Z", "data": map[string]any{"totalNanoAiu": 420}},
+		// A tool still running when the file ends has no known outcome.
+		start("2026-11-30T10:02:00Z", "t-open", "bash", map[string]any{"command": "sleep 9"}, nil),
+	)
+	commits := func(cwd string, from, to time.Time) []Commit {
+		if cwd != "/work/app" {
+			t.Fatalf("commit lookup in %q; want the session's working directory", cwd)
+		}
+		return []Commit{{SHA: "0123456789abcdef0123456789abcdef01234567", Subject: "fix login", Reachable: true}}
+	}
+	repository := func(cwd string) string { return "https://gitlab.example.com/team/app" }
+	s, err := BuildCopilot(CopilotInput{Path: path, Commits: commits}, Identity{CopilotEmail: "dev@example.com"}, repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spans := map[string]map[string]any{}
+	failed := map[string]bool{}
+	for _, span := range s.Spans {
+		toolID, _ := span.Attrs["gen_ai.tool.call.id"].(string)
+		callID, _ := span.Attrs["gen_ai.response.id"].(string)
+		id := cmp.Or(toolID, callID)
+		spans[id], failed[id] = span.Attrs, span.Failed
+	}
+	want := map[string]map[string]any{
+		"t-commit": {"process.exit.code": 0, "github.copilot.permission.result": "approved",
+			"vcs.ref.head.revision": "0123456789abcdef0123456789abcdef01234567"},
+		"t-fail":   {"error.type": "ToolError"},
+		"t-mcp":    {"github.copilot.tool.parameters.mcp_server_name": "github-mcp-server", "github.copilot.tool.parameters.mcp_tool_name": "get_file_contents"},
+		"t-skill":  {"gen_ai.skill.name": "release", "github.copilot.skill.source": "project"},
+		"t-cancel": {"error.type": "cancelled"},
+		"t-denied": {"error.type": "denied", "github.copilot.permission.result": "denied-interactively-by-user"},
+		// The credits of a prompt go on its last model call.
+		"c-2": {"github.copilot.nano_aiu": float64(300)},
+		"c-3": {"github.copilot.nano_aiu": float64(120)},
+	}
+	for id, attrs := range want {
+		for key, value := range attrs {
+			if spans[id][key] != value {
+				t.Errorf("%s %s = %v; want %v", id, key, spans[id][key], value)
+			}
+		}
+	}
+	if _, ok := spans["c-1"]["github.copilot.nano_aiu"]; ok {
+		t.Error("c-1 has credits; only a prompt's last call carries them")
+	}
+	if _, ok := spans["t-open"]; ok || s.Missing["tool calls without a result"] != 1 {
+		t.Errorf("open tool call sent, missing %v; want it counted missing", s.Missing)
+	}
+	if failed["t-commit"] || !failed["t-fail"] || !failed["t-cancel"] || !failed["t-denied"] {
+		t.Errorf("failed = %v; want the error status on failed, cancelled and denied calls", failed)
+	}
+	if s.Common["vcs.repository.url.full"] != "https://gitlab.example.com/team/app" {
+		t.Errorf("repository = %v", s.Common["vcs.repository.url.full"])
+	}
+	for _, e := range s.Events {
+		if e.Attrs["github.copilot.git.branch"] != "feat/x" {
+			t.Errorf("prompt %v; want the session branch", e.Attrs)
+		}
+	}
+	for _, attrs := range spans {
+		for _, v := range attrs {
+			if text, ok := v.(string); ok && (strings.Contains(text, "secret") || strings.Contains(text, "rm -rf")) {
+				t.Errorf("span carries %q; skill text and tool arguments are never sent", text)
+			}
+		}
 	}
 }

@@ -177,18 +177,15 @@ func uploadSessions(ctx context.Context, opts options, stdout, stderr io.Writer,
 	want := func(id string) bool { return len(pinned) == 0 || pinned[id] }
 
 	repos := repositoryResolver()
-	commits := &commitIndex{email: ident.Email, byRepo: map[string][]commit{}}
-	var reposMu, commitsMu sync.Mutex
+	var reposMu sync.Mutex
 	lookupRepo := func(cwd string) string {
 		reposMu.Lock()
 		defer reposMu.Unlock()
 		return repos(cwd)
 	}
-	lookupCommits := func(repo string, from, to time.Time) []telemetry.Commit {
-		commitsMu.Lock()
-		defer commitsMu.Unlock()
-		return commits.between(repo, from, to)
-	}
+	lookupCommits := commitLookup(ident.Email)
+	// Copilot keeps no account email; its identity is the git user.email, which authors the commits.
+	lookupCopilotCommits := commitLookup(ident.CopilotEmail)
 	type job struct {
 		source, id, path string
 		build            func() (*telemetry.Session, error)
@@ -277,7 +274,7 @@ func uploadSessions(ctx context.Context, opts options, stdout, stderr io.Writer,
 				continue
 			}
 			jobs = append(jobs, job{"copilot", id, path, func() (*telemetry.Session, error) {
-				return telemetry.BuildCopilot(path, ident)
+				return telemetry.BuildCopilot(telemetry.CopilotInput{Path: path, Commits: lookupCopilotCommits}, ident, lookupRepo)
 			}})
 		}
 	}
@@ -683,6 +680,17 @@ type commit struct {
 // commitIndex lists the signed-in user's commits per repository, once, from local refs; a
 // repository's worktrees share them, so a commit made in another worktree is found too. The reflog
 // keeps commits of deleted branches; Reachable tells an amended commit from its replacement.
+// commitLookup lists the commits that email authored in a working directory's repository; jobs build in parallel.
+func commitLookup(email string) func(cwd string, from, to time.Time) []telemetry.Commit {
+	index := &commitIndex{email: email, byRepo: map[string][]commit{}}
+	var mu sync.Mutex
+	return func(cwd string, from, to time.Time) []telemetry.Commit {
+		mu.Lock()
+		defer mu.Unlock()
+		return index.between(cwd, from, to)
+	}
+}
+
 type commitIndex struct {
 	email  string
 	byRepo map[string][]commit
