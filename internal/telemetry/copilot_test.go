@@ -125,6 +125,42 @@ func TestBuildCopilot(t *testing.T) {
 	}
 }
 
+// turnId is the agent loop's step, so two messages sent during one model call share it; the position tells them apart.
+func TestBuildCopilotMidTurnMessagePosition(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session-state", "s-1", "events.jsonl")
+	message := func(at, interaction, turn, source string) map[string]any {
+		data := map[string]any{"interactionId": interaction, "turnId": turn}
+		if source != "" {
+			data["source"] = source
+		}
+		return map[string]any{"type": "user.message", "timestamp": at, "data": data}
+	}
+	writeLines(t, path,
+		message("2026-12-01T10:00:00Z", "i-1", "0", ""),
+		message("2026-12-01T10:00:01Z", "i-1", "0", "agent-s-1"),
+		message("2026-12-01T10:00:02Z", "i-1", "3", ""),
+		message("2026-12-01T10:00:03Z", "i-1", "3", ""),
+		message("2026-12-01T10:01:00Z", "i-2", "0", ""),
+	)
+	s, err := BuildCopilot(CopilotInput{Path: path}, Identity{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []any
+	for _, event := range s.Events {
+		got = append(got, event.Attrs["navigara.message_index"])
+	}
+	want := []any{nil, nil, 1, 2, nil}
+	if len(got) != len(want) {
+		t.Fatalf("positions = %v; want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("positions = %v; want %v: a sub-agent's task message is no message of the person", got, want)
+		}
+	}
+}
+
 func TestBuildCopilotToolCallsCostAndRepository(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session-state", "s-2", "events.jsonl")
 	start := func(at, id, name string, args map[string]any, extra map[string]any) map[string]any {
