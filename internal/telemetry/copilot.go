@@ -192,6 +192,8 @@ type copilotBuild struct {
 	nanoAiu       float64
 	pendingNano   float64
 	repositorySet bool
+	// messages counts the person's messages per interaction; a sub-agent's task message has a source.
+	messages map[string]int
 }
 
 func (b *copilotBuild) read(row copilotRow) {
@@ -204,7 +206,19 @@ func (b *copilotBuild) read(row copilotRow) {
 	case "session.context_changed":
 		b.context(d.copilotContext)
 	case "user.message":
-		b.s.copilotPrompt(row, b.branch)
+		// Live sends no user.message for a sub-agent's task, so neither does backfill.
+		if d.Source != "" {
+			break
+		}
+		position := 0
+		if d.InteractionID != "" {
+			if b.messages == nil {
+				b.messages = map[string]int{}
+			}
+			position = b.messages[d.InteractionID]
+			b.messages[d.InteractionID]++
+		}
+		b.s.copilotPrompt(row, b.branch, position)
 	case "session.usage_record":
 		if b.s.copilotCall(b.traceID, row) {
 			b.lastCall = len(b.s.Spans) - 1
@@ -400,7 +414,9 @@ func (s *Session) copilotCall(traceID string, row copilotRow) bool {
 	return true
 }
 
-func (s *Session) copilotPrompt(row copilotRow, branch string) {
+// copilotPrompt sends a message's position in its interaction, as live keys a mid-turn message by it; turnId is
+// the agent loop's step, which two messages can share.
+func (s *Session) copilotPrompt(row copilotRow, branch string, position int) {
 	if row.Data.InteractionID == "" || row.Timestamp.IsZero() {
 		s.miss("user messages without an interaction id")
 		return
@@ -411,6 +427,9 @@ func (s *Session) copilotPrompt(row copilotRow, branch string) {
 	}
 	if row.Data.TurnID != "" {
 		attrs["github.copilot.user.message.turn_id"] = row.Data.TurnID
+	}
+	if position > 0 {
+		attrs["navigara.message_index"] = position
 	}
 	if branch != "" {
 		attrs["github.copilot.git.branch"] = branch
