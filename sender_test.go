@@ -187,9 +187,9 @@ func TestSenderBackfillReceipt(t *testing.T) {
 		fail                               bool
 		summary                            string
 	}{
-		{"legacy ignores stray count", "", "5", "", `{}`, false, "Navigara did not report how many Codex usage records were skipped.\n"},
+		{"legacy ignores stray count", "", "5", "", `{}`, false, "Navigara did not report how many usage records were skipped.\n"},
 		{"zero", "v1", "0", "", `{}`, false, ""},
-		{"omitted", "v1", "3", "overlap-unverified-v1", `{}`, false, "3 Codex usage records were skipped because they may overlap live data.\n"},
+		{"omitted", "v1", "3", "overlap-unverified-v1", `{}`, false, "3 usage records were skipped because they may overlap live data.\n"},
 		{"negative", "v1", "-1", "", `{}`, true, ""},
 		{"missing", "v1", "", "", `{}`, true, ""},
 		{"signed", "v1", "+1", "overlap-unverified-v1", `{}`, true, ""},
@@ -206,8 +206,8 @@ func TestSenderBackfillReceipt(t *testing.T) {
 				}
 				header := http.Header{}
 				header.Set("X-Navigara-Backfill-Receipt", test.ack)
-				header.Set("X-Navigara-Backfill-Skipped-Codex-Datapoints", test.count)
-				header.Set("X-Navigara-Backfill-Codex-Skip-Reason", test.reason)
+				header.Set("X-Navigara-Backfill-Skipped-Datapoints", test.count)
+				header.Set("X-Navigara-Backfill-Skip-Reason", test.reason)
 				return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(test.response))}, nil
 			})
 			err := s.post(context.Background(), telemetry.Body{Path: "/v1/metrics", Data: []byte(`{}`)})
@@ -217,8 +217,8 @@ func TestSenderBackfillReceipt(t *testing.T) {
 			if test.fail && s.sent != 0 {
 				t.Fatal("invalid receipt counted as accepted")
 			}
-			if !test.fail && s.codexSummary() != test.summary {
-				t.Fatal(s.codexSummary())
+			if !test.fail && s.skippedSummary() != test.summary {
+				t.Fatal(s.skippedSummary())
 			}
 		})
 	}
@@ -229,6 +229,7 @@ func TestSenderParallelReceiptsReplaceResentBatch(t *testing.T) {
 	s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		header := http.Header{}
 		header.Set("X-Navigara-Backfill-Receipt", "v1")
+		// The Codex-named headers of a server before the Tool-neutral names.
 		header.Set("X-Navigara-Backfill-Skipped-Codex-Datapoints", "2")
 		header.Set("X-Navigara-Backfill-Codex-Skip-Reason", "overlap-unverified-v1")
 		return &http.Response{StatusCode: 200, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -244,11 +245,11 @@ func TestSenderParallelReceiptsReplaceResentBatch(t *testing.T) {
 		}(i)
 	}
 	workers.Wait()
-	if s.sent != 8 || !strings.Contains(s.codexSummary(), "8 Codex usage records were skipped") {
-		t.Fatalf("sent=%d, %s", s.sent, s.codexSummary())
+	if s.sent != 8 || !strings.Contains(s.skippedSummary(), "8 usage records were skipped") {
+		t.Fatalf("sent=%d, %s", s.sent, s.skippedSummary())
 	}
-	s.codexReceipts[[32]byte{}] = -1
-	if !strings.Contains(s.codexSummary(), "did not report") {
+	s.skipReceipts[[32]byte{}] = -1
+	if !strings.Contains(s.skippedSummary(), "did not report") {
 		t.Fatal("missing receipt became zero")
 	}
 }
