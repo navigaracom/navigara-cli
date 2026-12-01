@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 )
@@ -284,10 +283,8 @@ func setupAttempt(ctx context.Context, c accountConfig, opts options, home strin
 	}
 	url := welcomeURL(c.Host)
 	p.completed(sessions, selected, url)
-	if slices.Contains(selected, "codex") {
-		if receipt := s.skippedSummary(); receipt != "" {
-			p.status("Codex usage receipt", receipt)
-		}
+	if receipt := s.skippedSummary(); receipt != "" {
+		p.status("Usage receipt", receipt)
 	}
 	continueSetup(p, url, p.confirmOpen(), open)
 	return nil
