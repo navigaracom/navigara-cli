@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -94,8 +95,12 @@ type copilotRow struct {
 		InteractionID string `json:"interactionId"`
 		TurnID        string `json:"turnId"`
 		Usage         struct {
-			Model            string  `json:"model"`
-			APICallID        string  `json:"apiCallId"`
+			Model     string `json:"model"`
+			APICallID string `json:"apiCallId"`
+			// Copilot 1.0.117 writes no apiCallId; its usageId is the call id the live span sends.
+			Accounting struct {
+				UsageID string `json:"usageId"`
+			} `json:"accounting"`
 			Initiator        string  `json:"initiator"`
 			InputTokens      int64   `json:"inputTokens"`
 			OutputTokens     int64   `json:"outputTokens"`
@@ -113,13 +118,14 @@ type copilotRow struct {
 
 func (s *Session) copilotCall(traceID string, row copilotRow) {
 	u := row.Data.Usage
+	callID := cmp.Or(u.APICallID, u.Accounting.UsageID)
 	// Without the call id the span cannot meet its live copy, so it would count twice.
-	if u.APICallID == "" || row.Timestamp.IsZero() {
+	if callID == "" || row.Timestamp.IsZero() {
 		s.miss("usage records without a call id")
 		return
 	}
 	attrs := map[string]any{
-		"gen_ai.operation.name": "chat", "gen_ai.response.id": u.APICallID,
+		"gen_ai.operation.name": "chat", "gen_ai.response.id": callID,
 		"gen_ai.request.model": u.Model, "gen_ai.response.model": u.Model,
 		"gen_ai.usage.input_tokens": u.InputTokens, "gen_ai.usage.output_tokens": u.OutputTokens,
 	}
@@ -132,7 +138,7 @@ func (s *Session) copilotCall(traceID string, row copilotRow) {
 	if u.Initiator != "" {
 		attrs["github.copilot.initiator"] = u.Initiator
 	}
-	sum := sha256.Sum256([]byte(u.APICallID))
+	sum := sha256.Sum256([]byte(callID))
 	// The record is written when the call ends.
 	start := row.Timestamp.Add(-time.Duration(u.Duration * float64(time.Millisecond)))
 	s.Spans = append(s.Spans, Span{Name: "chat " + u.Model, Start: start, End: row.Timestamp,

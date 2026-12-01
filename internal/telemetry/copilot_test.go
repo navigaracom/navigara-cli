@@ -23,6 +23,11 @@ func TestBuildCopilot(t *testing.T) {
 		copilotUsage("2026-11-02T12:48:18Z", "msg_2", "gpt-6", 500, 20, 400, 0, 500),
 		copilotUsage("2026-11-02T12:48:17Z", "msg_1", "claude-haiku-4.5", 18010, 42, 0, 18000, 1161),
 		copilotUsage("2026-11-02T12:48:19Z", "", "gpt-6", 1, 1, 0, 0, 1),
+		// Copilot 1.0.117: no apiCallId, the call id is the usageId.
+		map[string]any{"type": "session.usage_record", "timestamp": "2026-11-02T12:48:20Z", "data": map[string]any{
+			"apiCallIdFromUsageId": true, "usage": map[string]any{
+				"accounting": map[string]any{"sourceSessionId": "s-1", "sequence": 3, "usageId": "usage-3"},
+				"model":      "gpt-6", "initiator": "agent", "inputTokens": 30, "outputTokens": 3, "duration": 10}}},
 		map[string]any{"type": "session.usage_record", "timestamp": "not a time"},
 		// Totals at shutdown are not counted missing when per-call records exist.
 		map[string]any{"type": "session.shutdown", "timestamp": "2026-11-02T12:49:00Z", "data": map[string]any{
@@ -43,7 +48,7 @@ func TestBuildCopilot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Spans) != 2 || len(s.Events) != 1 || s.Missing["usage records without a call id"] != 1 || s.Missing["unreadable records"] != 1 || len(s.Missing) != 2 {
+	if len(s.Spans) != 3 || s.Spans[2].Attrs["gen_ai.response.id"] != "usage-3" || s.Spans[2].SpanID == s.Spans[1].SpanID || len(s.Events) != 1 || s.Missing["usage records without a call id"] != 1 || s.Missing["unreadable records"] != 1 || len(s.Missing) != 2 {
 		t.Fatalf("spans %d, events %d, missing %v", len(s.Spans), len(s.Events), s.Missing)
 	}
 	call := s.Spans[0]
