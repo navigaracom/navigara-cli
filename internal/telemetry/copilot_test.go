@@ -150,13 +150,13 @@ func TestBuildCopilotMidTurnMessagePosition(t *testing.T) {
 	for _, event := range s.Events {
 		got = append(got, event.Attrs["navigara.message_index"])
 	}
-	want := []any{nil, nil, 1, 2, nil}
+	want := []any{nil, 1, 2, nil}
 	if len(got) != len(want) {
 		t.Fatalf("positions = %v; want %v", got, want)
 	}
 	for i := range want {
 		if got[i] != want[i] {
-			t.Fatalf("positions = %v; want %v: a sub-agent's task message is no message of the person", got, want)
+			t.Fatalf("positions = %v; want %v: a sub-agent's task message is no message of the person and is not sent", got, want)
 		}
 	}
 }

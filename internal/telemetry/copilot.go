@@ -206,8 +206,12 @@ func (b *copilotBuild) read(row copilotRow) {
 	case "session.context_changed":
 		b.context(d.copilotContext)
 	case "user.message":
+		// Live sends no user.message for a sub-agent's task, so neither does backfill.
+		if d.Source != "" {
+			break
+		}
 		position := 0
-		if d.Source == "" && d.InteractionID != "" {
+		if d.InteractionID != "" {
 			if b.messages == nil {
 				b.messages = map[string]int{}
 			}
