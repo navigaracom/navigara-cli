@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 )
@@ -284,10 +283,8 @@ func setupAttempt(ctx context.Context, c accountConfig, opts options, home strin
 	}
 	url := welcomeURL(c.Host)
 	p.completed(sessions, selected, url)
-	if slices.Contains(selected, "codex") {
-		if receipt := s.codexSummary(); receipt != "" {
-			p.status("Codex usage receipt", receipt)
-		}
+	if receipt := s.skippedSummary(); receipt != "" {
+		p.status("Usage receipt", receipt)
 	}
 	continueSetup(p, url, p.confirmOpen(), open)
 	return nil
@@ -377,7 +374,7 @@ func resumeSetup(ctx context.Context, dir, host string, p *setupInput, stderr io
 		progress.stop()
 		return err
 	}
-	body := fmt.Sprintf("Navigara received %d upload batches.\n", s.sent) + s.codexSummary()
+	body := fmt.Sprintf("Navigara received %d upload batches.\n", s.sent) + s.skippedSummary()
 	url := ""
 	if m.OrganizationID != "" {
 		url = welcomeURL(c.Host)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -22,11 +23,11 @@ import (
 )
 
 type sender struct {
-	client        *http.Client
-	base, token   string
-	sent          int
-	sentMu        sync.Mutex
-	codexReceipts map[[32]byte]int
+	client       *http.Client
+	base, token  string
+	sent         int
+	sentMu       sync.Mutex
+	skipReceipts map[[32]byte]int
 	// retried reports each failed attempt that will be retried. It can be called concurrently.
 	retried func(string)
 	// explicitKey marks a key from --token or NAVIGARA_TOKEN, which login does not replace.
@@ -151,14 +152,16 @@ func (s *sender) send(ctx context.Context, b telemetry.Body, probe bool) error {
 				if resp.Header.Get("X-Navigara-Backfill-Receipt") != "v1" {
 					return errors.New("unsupported backfill receipt version")
 				}
-				count := resp.Header.Get("X-Navigara-Backfill-Skipped-Codex-Datapoints")
+				// A server before the Tool-neutral names sends only the Codex-named headers.
+				count := cmp.Or(resp.Header.Get("X-Navigara-Backfill-Skipped-Datapoints"), resp.Header.Get("X-Navigara-Backfill-Skipped-Codex-Datapoints"))
+				reason := cmp.Or(resp.Header.Get("X-Navigara-Backfill-Skip-Reason"), resp.Header.Get("X-Navigara-Backfill-Codex-Skip-Reason"))
 				var err error
 				skipped, err = strconv.Atoi(count)
 				if err != nil || skipped < 0 || strings.Trim(count, "0123456789") != "" {
-					return errors.New("invalid Codex omission count in backfill receipt")
+					return errors.New("invalid omission count in backfill receipt")
 				}
-				if skipped > 0 && resp.Header.Get("X-Navigara-Backfill-Codex-Skip-Reason") != "overlap-unverified-v1" {
-					return errors.New("unsupported Codex omission reason in backfill receipt")
+				if skipped > 0 && reason != "overlap-unverified-v1" {
+					return errors.New("unsupported omission reason in backfill receipt")
 				}
 			}
 			if probe {
@@ -169,10 +172,10 @@ func (s *sender) send(ctx context.Context, b telemetry.Body, probe bool) error {
 				s.sentMu.Lock()
 				s.sent++
 				if b.Path == "/v1/metrics" {
-					if s.codexReceipts == nil {
-						s.codexReceipts = make(map[[32]byte]int)
+					if s.skipReceipts == nil {
+						s.skipReceipts = make(map[[32]byte]int)
 					}
-					s.codexReceipts[sha256.Sum256(b.Data)] = skipped
+					s.skipReceipts[sha256.Sum256(b.Data)] = skipped
 				}
 				s.sentMu.Unlock()
 			}
@@ -204,18 +207,18 @@ func cancelled(ctx context.Context, last error) error {
 }
 
 // Repeated frozen batches replace their receipt; resume never adds a prior run's totals.
-func (s *sender) codexSummary() string {
+func (s *sender) skippedSummary() string {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
 	total := 0
-	for _, count := range s.codexReceipts {
+	for _, count := range s.skipReceipts {
 		if count < 0 || count > int(^uint(0)>>1)-total {
-			return "Navigara did not report how many Codex usage records were skipped.\n"
+			return "Navigara did not report how many usage records were skipped.\n"
 		}
 		total += count
 	}
 	if total == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d Codex usage records were skipped because they may overlap live data.\n", total)
+	return fmt.Sprintf("%d usage records were skipped because they may overlap live data.\n", total)
 }

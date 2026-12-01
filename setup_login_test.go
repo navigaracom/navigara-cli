@@ -497,6 +497,33 @@ func TestSetupKeepsCheckpointWhenFilesWereSkipped(t *testing.T) {
 	}
 }
 
+func TestSetupShowsSkippedRecordsOfAClaudeOnlyImport(t *testing.T) {
+	claude, codex := fixtureHomes(t)
+	home := filepath.Dir(claude)
+	setConfigHome(t, filepath.Join(home, "config"))
+	t.Setenv("CLAUDE_CONFIG_DIR", claude)
+	t.Setenv("CODEX_HOME", codex)
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Setenv("ZDOTDIR", home)
+	srv := setupAccountServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Navigara-Backfill-Policy", "session-live-wins-v1")
+		if r.Header.Get("X-Navigara-Backfill-Receipt") == "v1" && strings.HasSuffix(r.URL.Path, "/v1/metrics") {
+			w.Header().Set("X-Navigara-Backfill-Receipt", "v1")
+			w.Header().Set("X-Navigara-Backfill-Skipped-Datapoints", "2")
+			w.Header().Set("X-Navigara-Backfill-Skip-Reason", "overlap-unverified-v1")
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+	var out, errs bytes.Buffer
+	if code := runSetup(context.Background(), nil, strings.NewReader("y\nn\n\nall\ny\n"), &out, &errs); code != 0 {
+		t.Fatalf("wizard = %d: %s", code, &errs)
+	}
+	if !strings.Contains(out.String(), "usage records were skipped because they may overlap live data.") {
+		t.Fatalf("a Claude-only import hid its skipped records: %s", &out)
+	}
+}
+
 func TestSetupKeepsCheckpointForUnreadableSubagent(t *testing.T) {
 	skipOnWindows(t, "Windows cannot make a file unreadable with chmod")
 	claude, codex := fixtureHomes(t)
