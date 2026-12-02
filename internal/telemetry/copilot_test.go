@@ -271,3 +271,40 @@ func TestBuildCopilotToolCallsCostAndRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCopilotSubagents(t *testing.T) {
+	home, repo := t.TempDir(), t.TempDir()
+	writeLines(t, filepath.Join(repo, ".github", "agents", "bug-hunter.agent.md"))
+	writeLines(t, filepath.Join(home, "agents", "planner.agent.md"))
+	path := filepath.Join(home, "session-state", "s-3", "events.jsonl")
+	task := func(at, id, agent string) []map[string]any {
+		return []map[string]any{
+			map[string]any{"type": "tool.execution_start", "timestamp": at, "data": map[string]any{"toolCallId": id, "toolName": "task"}},
+			map[string]any{"type": "subagent.started", "timestamp": at, "data": map[string]any{"toolCallId": id, "agentName": agent, "agentType": agent}},
+			map[string]any{"type": "tool.execution_complete", "timestamp": at, "data": map[string]any{"toolCallId": id, "success": true}},
+		}
+	}
+	lines := []map[string]any{
+		map[string]any{"type": "session.start", "timestamp": "2026-12-02T10:00:00Z", "data": map[string]any{
+			"context": map[string]any{"cwd": filepath.Join(repo, "src"), "gitRoot": repo}}},
+		map[string]any{"type": "user.message", "timestamp": "2026-12-02T10:00:01Z", "data": map[string]any{"interactionId": "i-1"}},
+	}
+	lines = append(lines, task("2026-12-02T10:00:02Z", "call-1", "bug-hunter")...)
+	lines = append(lines, task("2026-12-02T10:00:03Z", "call-2", "explore")...)
+	writeLines(t, path, lines...)
+
+	s, err := BuildCopilot(CopilotInput{Path: path}, Identity{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := map[string]any{}
+	for _, span := range s.Spans {
+		targets[span.Attrs["gen_ai.tool.call.id"].(string)] = span.Attrs["gen_ai.transfer.target.name"]
+	}
+	if targets["call-1"] != "bug-hunter" || targets["call-2"] != "explore" {
+		t.Errorf("targets = %v; want each task call to name its sub-agent", targets)
+	}
+	if got := s.Events[0].Attrs["github.copilot.context.custom_agent_names"]; got != `["planner","bug-hunter"]` {
+		t.Errorf("custom agents = %v; want the home and repository agents", got)
+	}
+}
