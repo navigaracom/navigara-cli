@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,7 +44,7 @@ var copilotTypes = [][]byte{
 	[]byte(`"session.usage_record"`), []byte(`"user.message"`), []byte(`"session.shutdown"`),
 	[]byte(`"session.start"`), []byte(`"session.context_changed"`), []byte(`"session.usage_checkpoint"`),
 	[]byte(`"tool.execution_start"`), []byte(`"tool.execution_complete"`), []byte(`"permission.completed"`),
-	[]byte(`"skill.invoked"`), []byte(`"abort"`),
+	[]byte(`"skill.invoked"`), []byte(`"abort"`), []byte(`"subagent.started"`),
 }
 
 // BuildCopilot rebuilds what Copilot CLI sends live: one chat span per usage record, keyed by its call
@@ -65,6 +66,7 @@ func BuildCopilot(in CopilotInput, ident Identity, repository func(cwd string) s
 	}
 	sum := sha256.Sum256([]byte(id))
 	b := &copilotBuild{s: s, traceID: hex.EncodeToString(sum[:16]), repository: repository,
+		home: filepath.Dir(filepath.Dir(filepath.Dir(in.Path))), customAgents: map[string]string{},
 		tools: map[string]*copilotTool{}, skillSources: map[string]string{}, lastCall: -1}
 	records, totals := 0, 0
 	r := bufio.NewReaderSize(f, 1<<20)
@@ -156,24 +158,26 @@ type copilotRow struct {
 			Code string `json:"code"`
 		} `json:"error"`
 		// Result is the permission answer of permission.completed; tool.execution_complete has another shape.
-		Result json.RawMessage `json:"result"`
-		Name   string          `json:"name"`
-		Source string          `json:"source"`
+		Result    json.RawMessage `json:"result"`
+		Name      string          `json:"name"`
+		Source    string          `json:"source"`
+		AgentName string          `json:"agentName"`
 	} `json:"data"`
 }
 
 type copilotContext struct {
-	Cwd    string `json:"cwd"`
-	Branch string `json:"branch"`
+	Cwd     string `json:"cwd"`
+	GitRoot string `json:"gitRoot"`
+	Branch  string `json:"branch"`
 }
 
 // copilotTool is one tool call, from its start to its result.
 type copilotTool struct {
-	id, name, cwd, command, mcpServer, mcpTool, skill, permission string
-	start, end                                                    time.Time
-	done, success                                                 bool
-	exitCode                                                      *int
-	errorCode                                                     string
+	id, name, cwd, command, mcpServer, mcpTool, skill, permission, subagent string
+	start, end                                                              time.Time
+	done, success                                                           bool
+	exitCode                                                                *int
+	errorCode                                                               string
 }
 
 type copilotBuild struct {
@@ -181,9 +185,13 @@ type copilotBuild struct {
 	traceID    string
 	repository func(cwd string) string
 	cwd        string
+	gitRoot    string
 	branch     string
-	tools      map[string]*copilotTool
-	order      []string
+	// home is the Copilot home; customAgents caches the custom agent list per repository root.
+	home         string
+	customAgents map[string]string
+	tools        map[string]*copilotTool
+	order        []string
 	// skillSources is each skill's source tier, from skill.invoked.
 	skillSources map[string]string
 	aborts       []time.Time
@@ -218,7 +226,7 @@ func (b *copilotBuild) read(row copilotRow) {
 			position = b.messages[d.InteractionID]
 			b.messages[d.InteractionID]++
 		}
-		b.s.copilotPrompt(row, b.branch, position)
+		b.s.copilotPrompt(row, b.branch, b.customAgentNames(), position)
 	case "session.usage_record":
 		if b.s.copilotCall(b.traceID, row) {
 			b.lastCall = len(b.s.Spans) - 1
@@ -265,11 +273,15 @@ func (b *copilotBuild) read(row copilotRow) {
 		}
 	case "abort":
 		b.aborts = append(b.aborts, row.Timestamp)
+	case "subagent.started":
+		if d.ToolCallID != "" {
+			b.tool(d.ToolCallID).subagent = d.AgentName
+		}
 	}
 }
 
 func (b *copilotBuild) context(c copilotContext) {
-	b.cwd, b.branch = cmp.Or(c.Cwd, b.cwd), cmp.Or(c.Branch, b.branch)
+	b.cwd, b.gitRoot, b.branch = cmp.Or(c.Cwd, b.cwd), cmp.Or(c.GitRoot, b.gitRoot), cmp.Or(c.Branch, b.branch)
 	// shortcut: one repository per session, from its first working directory, as for Claude Code.
 	if !b.repositorySet && b.cwd != "" && b.repository != nil {
 		b.repositorySet = true
@@ -277,6 +289,36 @@ func (b *copilotBuild) context(c copilotContext) {
 			b.s.Common["vcs.repository.url.full"] = url
 		}
 	}
+}
+
+// customAgentNames is the JSON list live Copilot sends as github.copilot.context.custom_agent_names: the agent
+// files of the repository and of the Copilot home, named by file. Empty when there are none.
+// shortcut: organization and enterprise agents are not on disk, so backfill counts them as built-in.
+func (b *copilotBuild) customAgentNames() string {
+	if list, ok := b.customAgents[b.gitRoot]; ok {
+		return list
+	}
+	dirs := []string{filepath.Join(b.home, "agents")}
+	if b.gitRoot != "" {
+		dirs = append(dirs, filepath.Join(b.gitRoot, ".github", "agents"))
+	}
+	var names []string
+	for _, dir := range dirs {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.md"))
+		for _, file := range files {
+			name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(file), ".md"), ".agent")
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	list := ""
+	if len(names) > 0 {
+		encoded, _ := json.Marshal(names)
+		list = string(encoded)
+	}
+	b.customAgents[b.gitRoot] = list
+	return list
 }
 
 func (b *copilotBuild) tool(id string) *copilotTool {
@@ -342,6 +384,10 @@ func (b *copilotBuild) toolSpans() {
 			if source := b.skillSources[tool.skill]; source != "" {
 				attrs["github.copilot.skill.source"] = source
 			}
+		}
+		// Live names the sub-agent on the task call that starts it; vision keys the sub-agent on that call.
+		if tool.subagent != "" {
+			attrs["gen_ai.transfer.target.name"] = tool.subagent
 		}
 		if sha := b.commit(tool); sha != "" {
 			attrs["vcs.ref.head.revision"] = sha
@@ -416,7 +462,7 @@ func (s *Session) copilotCall(traceID string, row copilotRow) bool {
 
 // copilotPrompt sends a message's position in its interaction, as live keys a mid-turn message by it; turnId is
 // the agent loop's step, which two messages can share.
-func (s *Session) copilotPrompt(row copilotRow, branch string, position int) {
+func (s *Session) copilotPrompt(row copilotRow, branch, customAgents string, position int) {
 	if row.Data.InteractionID == "" || row.Timestamp.IsZero() {
 		s.miss("user messages without an interaction id")
 		return
@@ -433,6 +479,9 @@ func (s *Session) copilotPrompt(row copilotRow, branch string, position int) {
 	}
 	if branch != "" {
 		attrs["github.copilot.git.branch"] = branch
+	}
+	if customAgents != "" {
+		attrs["github.copilot.context.custom_agent_names"] = customAgents
 	}
 	s.event("github.copilot.user.message", row.Timestamp, attrs)
 }
