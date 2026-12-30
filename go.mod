@@ -1,6 +1,6 @@
 module github.com/navigaracom/navigara-cli
 
-go 1.27.0
+go 1.27.5
 
 require (
 	charm.land/bubbletea/v2 v2.0.2
@@ -9,7 +9,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.11.6
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/pelletier/go-toml/v2 v2.2.4
-	golang.org/x/sys v0.42.0
+	golang.org/x/sys v0.44.0
 )
 
 require (
